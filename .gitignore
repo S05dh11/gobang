@@ -1,0 +1,17 @@
+# Compiled executables
+gobang
+*.o
+*.exe
+
+# Dependencies
+*.d
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+Thumbs.db
+.DS_Store
