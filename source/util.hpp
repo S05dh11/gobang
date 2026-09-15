@@ -62,10 +62,16 @@ class mysql_util{
     //执行SQL语句
         static bool mysql_exec(MYSQL *mysql, const std::string &sql)
         {
+            //数据库连接失效时直接返回，避免对空指针调用 MySQL API
+            if(mysql == NULL || sql.empty())
+            {
+                ELOG("mysql query skipped: invalid connection or empty sql");
+                return false;
+            }
             int ret = mysql_query(mysql, sql.c_str());
             if(ret != 0)
             {
-                ELOG("%s", sql.c_str());
+                //日志不输出完整 SQL，避免把密码等用户输入写入日志
                 ELOG("mysql query failed:%s",mysql_error(mysql));
                 return false;
             }
@@ -135,6 +141,7 @@ class string_util{
                          const std::string &sep,             //分隔符
                          std::vector<std::string> &res)      //结果
         {
+            if(src.empty() || sep.empty()) { return 0; }
             size_t pos, idx = 0;                             //pos查找到分隔符位置，idx查找起始位置
             while(idx < src.size())
             {
@@ -181,7 +188,8 @@ class file_util{
             //将文件所有数据读取出来；
             // 且C++11 及以后版本中，std::string 的内部数据是连续存储的，
             // 并且 &body[0] 可以获取指向内部字符数组的指针。 
-            ifs.read(&body[0], fsize);    //read(目标地址， 读取字节数)
+            //空文件没有可写入的首地址，只有在有内容时才读取
+            if(fsize > 0) { ifs.read(&body[0], fsize); }    //read(目标地址， 读取字节数)
             if(ifs.good() == false)
             {
                 ELOG("read %s file content failed!", filename.c_str());

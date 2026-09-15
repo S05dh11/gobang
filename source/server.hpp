@@ -1,3 +1,4 @@
+//服务器模块：补充请求校验、身份校验和静态资源安全处理
 #ifndef __M_SRV_H__
 #define __M_SRV_H__
 #include "db.hpp"
@@ -6,6 +7,7 @@
 #include "room.hpp"
 #include "session.hpp"
 #include "util.hpp"
+#include <cctype>
 
 #define WWWROOT "./wwwroot/"
 class gobang_server{
@@ -25,9 +27,18 @@ class gobang_server{
             websocketpp::http::parser::request req = conn->get_request();
             std::string uri = req.get_uri();
             //2. 组合出文件的实际路径   相对根目录 + uri
+            //拒绝路径穿越和反斜杠，静态资源只能位于 wwwroot 目录内
+            if(uri.find("..") != std::string::npos || uri.find('\\') != std::string::npos ||
+               uri.find("%2e") != std::string::npos || uri.find("%2E") != std::string::npos ||
+               uri.find("%2f") != std::string::npos || uri.find("%2F") != std::string::npos)
+            {
+                conn->set_status(websocketpp::http::status_code::forbidden);
+                conn->set_body("Forbidden");
+                return;
+            }
             std::string realpath = _web_root + uri;
             //3. 如果请求的是个目录，增加一个后缀  login.html,    /  ->  /login.html   默认到登录界面
-            if (realpath.back() == '/') {
+            if (!realpath.empty() && realpath.back() == '/') {
                 realpath += "login.html";
             }
             //4. 读取文件内容
@@ -126,7 +137,8 @@ class gobang_server{
             }
             _sm.set_session_expire_time(ssp->ssid(), SESSION_TIMEOUT);
             //4. 设置响应头部：Set-Cookie,将sessionid通过cookie返回
-            std::string cookie_ssid = "SSID=" + std::to_string(ssp->ssid());
+            //限制 Cookie 作用域并禁止脚本读取，降低会话被窃取的风险
+            std::string cookie_ssid = "SSID=" + std::to_string(ssp->ssid()) + "; Path=/; HttpOnly; SameSite=Lax";
             conn->append_header("Set-Cookie", cookie_ssid);
             return http_resp(conn, true, websocketpp::http::status_code::ok , "登录成功");
         }
@@ -135,14 +147,18 @@ class gobang_server{
         bool get_cookie_val(const std::string &cookie_str, const std::string &key,  std::string &val) 
         {
             //1. 以 ; 作为间隔，对字符串进行分割，得到各个单个的cookie信息
-            std::string sep = "; ";
+            std::string sep = ";";
             std::vector<std::string> cookie_arr;
             string_util::split(cookie_str, sep, cookie_arr);
             for (auto str : cookie_arr) {
+                while(!str.empty() && std::isspace(static_cast<unsigned char>(str.front()))) { str.erase(str.begin()); }
+                while(!str.empty() && std::isspace(static_cast<unsigned char>(str.back()))) { str.pop_back(); }
                 //2. 对单个cookie字符串，以 = 为间隔进行分割，得到key和val
                 std::vector<std::string> tmp_arr;
-                string_util::split(str, "=", tmp_arr);
-                if (tmp_arr.size() != 2) { continue; }
+                size_t equal_pos = str.find('=');
+                if (equal_pos == std::string::npos) { continue; }
+                tmp_arr.push_back(str.substr(0, equal_pos));
+                tmp_arr.push_back(str.substr(equal_pos + 1));
                 if (tmp_arr[0] == key) {
                     val = tmp_arr[1];
                     return true;
@@ -169,7 +185,13 @@ class gobang_server{
                 return http_resp(conn, false, websocketpp::http::status_code::bad_request, "找不到ssid信息，请重新登录");
             }
             // 2. 在session管理中查找对应的会话信息
-            session_ptr ssp = _sm.get_session_by_ssid(std::stol(ssid_str)); //将字符串ssid转成数字ssid给服务器看
+            //Cookie 来自客户端，转换失败时返回未登录，不能让异常冒泡到事件循环
+            uint64_t ssid = 0;
+            size_t parsed = 0;
+            try { ssid = std::stoull(ssid_str, &parsed); }
+            catch(...) { return http_resp(conn, false, websocketpp::http::status_code::bad_request, "ssid信息无效"); }
+            if(parsed != ssid_str.size()) { return http_resp(conn, false, websocketpp::http::status_code::bad_request, "ssid信息无效"); }
+            session_ptr ssp = _sm.get_session_by_ssid(ssid);
             if (ssp.get() == nullptr) {
                 //没有找到session，则认为登录已经过期，需要重新登录
                 return http_resp(conn, false, websocketpp::http::status_code::bad_request, "登录过期，请重新登录");
@@ -244,7 +266,25 @@ class gobang_server{
                 return session_ptr();
             }
             // 2. 在session管理中查找对应的会话信息
-            session_ptr ssp = _sm.get_session_by_ssid(std::stol(ssid_str));  //字符串转数字给服务器看
+            //Cookie 来自客户端，转换失败时返回认证失败，不能让异常冒泡到事件循环
+            uint64_t ssid = 0;
+            size_t parsed = 0;
+            try { ssid = std::stoull(ssid_str, &parsed); }
+            catch(...) {
+                err_resp["optype"] = "hall_ready";
+                err_resp["reason"] = "SSID信息无效，需要重新登录";
+                err_resp["result"] = false;
+                ws_resp(conn, err_resp);
+                return session_ptr();
+            }
+            if(parsed != ssid_str.size()) {
+                err_resp["optype"] = "hall_ready";
+                err_resp["reason"] = "SSID信息无效，需要重新登录";
+                err_resp["result"] = false;
+                ws_resp(conn, err_resp);
+                return session_ptr();
+            }
+            session_ptr ssp = _sm.get_session_by_ssid(ssid);
             if (ssp.get() == nullptr) {
                 //没有找到session，则认为登录已经过期，需要重新登录
                 err_resp["optype"] = "hall_ready";
@@ -274,7 +314,13 @@ class gobang_server{
                 return ws_resp(conn, resp_json);
             }
             //3. 将当前客户端以及连接加入到游戏大厅
-            _om.enter_game_hall(ssp->get_user(), conn);
+            if(!_om.enter_game_hall(ssp->get_user(), conn))
+            {
+                resp_json["optype"] = "hall_ready";
+                resp_json["reason"] = "玩家已经在大厅中";
+                resp_json["result"] = false;
+                return ws_resp(conn, resp_json);
+            }
             //4. 给客户端响应游戏大厅连接建立成功
             resp_json["optype"] = "hall_ready";
             resp_json["result"] = true;
@@ -308,7 +354,13 @@ class gobang_server{
                 return ws_resp(conn, resp_json);
             }
             //4. 将当前用户添加到在线用户管理的游戏房间中
-            _om.enter_game_room(ssp->get_user(), conn);
+            if(!_om.enter_game_room(ssp->get_user(), conn))
+            {
+                resp_json["optype"] = "room_ready";
+                resp_json["reason"] = "玩家已经在房间中";
+                resp_json["result"] = false;
+                return ws_resp(conn, resp_json);
+            }
             //5. 将session重新设置为永久存在
             _sm.set_session_expire_time(ssp->ssid(), SESSION_FOREVER);
             //6. 回复房间准备完毕
@@ -346,6 +398,7 @@ class gobang_server{
                 return;
             }
             //1. 将玩家从游戏大厅中移除
+            _mm.del(ssp->get_user());
             _om.exit_game_hall(ssp->get_user());
             //2. 将session恢复生命周期的管理，设置定时销毁
             _sm.set_session_expire_time(ssp->ssid(), SESSION_TIMEOUT);
@@ -450,7 +503,7 @@ class gobang_server{
             }
             DLOG("房间：收到房间请求，开始处理....");
             //4. 通过房间模块进行消息请求的处理
-            return rp->handle_request(req_json);
+            return rp->handle_request(req_json, ssp->get_user());
         }
 
         void wsmsg_callback(websocketpp::connection_hdl hdl, wsserver_t::message_ptr msg) {

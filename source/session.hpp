@@ -1,4 +1,4 @@
-//session模块：保存客户端的用户状态信息
+//session模块：保存客户端的用户状态信息，并使用不可预测的会话标识
 
 #ifndef __M_SESSION_H__
 #define __M_SESSION_H__
@@ -7,6 +7,7 @@
 #include <websocketpp/server.hpp>                 /*引入 WebSocket 服务器的核心功能*/
 #include <websocketpp/config/asio_no_tls.hpp>     /*引入【非加密、异步】WebSocket 配置*/
 #include <unordered_map>
+#include <random>
 
 
 typedef enum{
@@ -66,12 +67,17 @@ class session_manager{
         session_ptr create_session(uint64_t uid, ss_status status)
         {
             std::unique_lock<std::recursive_mutex> lock(_mutex);
-            session_ptr ssp(new session(_next_ssid));
+            //使用随机 Session ID，避免客户端通过递增值遍历其他用户会话
+            std::random_device rd;
+            uint64_t ssid = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+            if(ssid == 0) { ssid = _next_ssid; }
+            while(_session.find(ssid) != _session.end()) { ++ssid; }
+            session_ptr ssp(new session(ssid));
             ssp->set_user(uid);
             ssp->set_status(status);
             _session[ssp->ssid()] = ssp;
 
-            _next_ssid++;
+            _next_ssid = ssid + 1;
             return ssp;
 
         }

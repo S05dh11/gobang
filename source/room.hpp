@@ -1,4 +1,4 @@
-//游戏房间板块设计
+//游戏房间板块设计：校验玩家身份、回合和棋盘坐标
 
 
 #ifndef __M_ROOM_H__
@@ -7,6 +7,7 @@
 #include "util.hpp"
 #include "online.hpp"
 #include "db.hpp"
+#include <mutex>
 
 typedef enum {
             GAME_START,
@@ -25,9 +26,11 @@ class room{
         int _player_count;
         uint64_t _white_id;
         uint64_t _black_id;
+        uint64_t _turn_uid;
         user_table *_tb_user;
         online_manager *_online_user;
         std::vector<std::vector<int>> _board;
+        std::mutex _mutex;
     private:
         bool five(int row, int col, int row_off, int col_off, int color)
         {
@@ -82,6 +85,9 @@ class room{
             _room_id(room_id),
             _status(GAME_START),
             _player_count(0),
+            _white_id(0),
+            _black_id(0),
+            _turn_uid(0),
             _tb_user(tb_user),
             _online_user(online_user),
             _board(BOARD_ROW, std::vector<int>(BOARD_COL, 0))
@@ -96,21 +102,44 @@ class room{
         uint64_t id() {return _room_id;}
         room_status status() {return _status;}
         int player_count() {return _player_count;}
-        void add_white_user(uint64_t uid) {_white_id = uid; _player_count++;}
+        void add_white_user(uint64_t uid) {_white_id = uid; _turn_uid = uid; _player_count++;}
         void add_black_user(uint64_t uid) {_black_id = uid; _player_count++;}
         uint64_t get_white_user() {return _white_id;}
         uint64_t get_black_user() {return _black_id;}
 
 
         /*处理下棋动作*/
-        Json::Value handle_chess(Json::Value &req)
+        //校验真实用户、坐标和回合，防止客户端伪造身份或越界访问棋盘
+        Json::Value handle_chess(Json::Value &req, uint64_t actor_uid)
         {
             Json::Value json_resp = req;
 
             //1. 判断房间中两个玩家是否都在线，任意一个不在线，另一方胜利
             int chess_row = req["row"].asInt();
             int chess_col = req["col"].asInt();
-            uint64_t cur_uid = req["uid"].asUInt64();
+            uint64_t cur_uid = actor_uid;
+            json_resp["uid"] = (Json::UInt64)actor_uid;
+            json_resp["winner"] = (Json::UInt64)0;
+            if(actor_uid != _white_id && actor_uid != _black_id)
+            {
+                json_resp["result"] = false;
+                json_resp["reason"] = "玩家不属于当前房间";
+                return json_resp;
+            }
+            if(!req["row"].isInt() || !req["col"].isInt() ||
+               chess_row < 0 || chess_row >= BOARD_ROW ||
+               chess_col < 0 || chess_col >= BOARD_COL)
+            {
+                json_resp["result"] = false;
+                json_resp["reason"] = "棋盘坐标无效";
+                return json_resp;
+            }
+            if(cur_uid != _turn_uid)
+            {
+                json_resp["result"] = false;
+                json_resp["reason"] = "还没有轮到该玩家走棋";
+                return json_resp;
+            }
             if(_online_user->is_in_room(_white_id) == false)
             {
                 json_resp["result"] = true;
@@ -145,17 +174,32 @@ class room{
                 json_resp["reason"] = "五星连珠，战无敌！";
                 json_resp["winner"] =  winner_id;
             }
+            _turn_uid = cur_uid == _white_id ? _black_id : _white_id;
                 json_resp["result"] = true;
                 return json_resp;
         }
 
         /*处理聊天动作*/
-        Json::Value handle_chat(Json::Value &req)
+        //聊天消息使用真实用户 ID，并限制消息长度，避免伪造身份和超大请求
+        Json::Value handle_chat(Json::Value &req, uint64_t actor_uid)
         {
             Json::Value json_resp = req;
+            if(actor_uid != _white_id && actor_uid != _black_id)
+            {
+                json_resp["result"] = false;
+                json_resp["reason"] = "玩家不属于当前房间";
+                return json_resp;
+            }
+            json_resp["uid"] = (Json::UInt64)actor_uid;
 
             //1. 检查消息是否包含敏感词
             std::string msg = req["message"].asString();
+            if(!req["message"].isString() || msg.empty() || msg.size() > 512)
+            {
+                json_resp["result"] = false;
+                json_resp["reason"] = "聊天内容无效";
+                return json_resp;
+            }
             size_t pos = msg.find("垃圾");
             if(pos != std::string::npos)
             {
@@ -172,11 +216,18 @@ class room{
         /*处理玩家退出动作*/
         void handle_exit(uint64_t uid)
         {
+            std::unique_lock<std::mutex> lock(_mutex);
+            if(uid != _white_id && uid != _black_id)
+            {
+                return;
+            }
             Json::Value json_resp;
             //下棋中退出，对方胜利
             //下棋结束后退出，正常退出
             if(_status == GAME_START)
             {
+                //断线判负只结算一次，并同步更新双方战绩
+                uint64_t winner_id = uid == _white_id ? _black_id : _white_id;
                 json_resp["optype"] = "put_chess";
                 json_resp["result"] = true;
                 json_resp["reason"] = "对方掉线，不战而胜！";
@@ -184,19 +235,33 @@ class room{
                 json_resp["uid"] = uid;
                 json_resp["row"] = -1;
                 json_resp["col"] = -1;
-                json_resp["winner"] = uid == _white_id ? _black_id : _white_id;
+                json_resp["winner"] = winner_id;
+                _tb_user->win(winner_id);
+                _tb_user->lose(uid);
+                _status = GAME_OVER;
             
             
                 broadcast(json_resp);
 
             }
             //房间中玩家数量--
-            _player_count--;
+            if(_player_count > 0) { _player_count--; }
         }
 
         /*总的请求处理函数，在函数内部，区分请求类型，根据不同的请求调用不同的处理函数，得到响应进行广播*/
-        void handle_request(Json::Value &req)
+        //房间请求统一使用服务器解析出的 actor_uid，不信任客户端 uid 字段
+        void handle_request(Json::Value &req, uint64_t actor_uid)
         {
+            std::unique_lock<std::mutex> lock(_mutex);
+            //请求字段必须完整，未知或畸形消息不能进入棋局处理流程
+            if(!req.isObject() || !req["optype"].isString() || !req["room_id"].isUInt64())
+            {
+                Json::Value invalid_resp;
+                invalid_resp["optype"] = "unknown";
+                invalid_resp["result"] = false;
+                invalid_resp["reason"] = "房间请求格式错误";
+                return broadcast(invalid_resp);
+            }
             //1. 校验房间号是否匹配
             Json::Value json_resp;
             uint64_t room_id = req["room_id"].asUInt64();
@@ -219,7 +284,7 @@ class room{
                     json_resp["reason"] = "游戏已经结束";
                     return broadcast(json_resp);
                 }
-                json_resp = handle_chess(req);
+                json_resp = handle_chess(req, actor_uid);
                 if(json_resp["winner"].asUInt64() != 0)
                 {
                     uint64_t winner_id = json_resp["winner"].asUInt64();
@@ -232,7 +297,7 @@ class room{
             }
             else if(req["optype"].asString() == "chat")
             {
-                json_resp = handle_chat(req);
+                json_resp = handle_chat(req, actor_uid);
             }
             else
             {

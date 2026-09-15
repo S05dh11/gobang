@@ -1,3 +1,4 @@
+<!-- 房间页面：使用安全文本渲染和当前协议对应的 WebSocket 连接 -->
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -35,7 +36,9 @@
         let chess = document.getElementById('chess');
         let context = chess.getContext('2d');//获取chess控件的2d画布
         
-        var ws_url = "ws://" + location.host + "/room";
+        //根据当前页面协议选择 WebSocket 协议，HTTPS 页面必须使用加密连接
+        var ws_protocol = location.protocol === "https:" ? "wss://" : "ws://";
+        var ws_url = ws_protocol + location.host + "/room";
         var ws_hdl = new WebSocket(ws_url);
 
         var room_info = null;//用于保存房间信息 
@@ -209,7 +212,8 @@
                     return;
                 }
                 var msg_div = document.createElement("p");
-                msg_div.innerHTML = info.message;
+                //聊天内容来自对手，使用 textContent 防止 HTML/脚本注入
+                msg_div.textContent = info.message;
                 if (info.uid == room_info.uid) {
                     msg_div.setAttribute("id", "self_msg");
                 }else {

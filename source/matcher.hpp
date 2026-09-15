@@ -1,9 +1,13 @@
+//匹配模块：保证队列去重、正确等待并支持线程安全退出
 #ifndef __M_MATCHER_H__
 #define __M_MATCHER_H__
 
 #include <list>
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
+#include <thread>
+#include <algorithm>
 #include "util.hpp"
 #include "db.hpp"
 #include "room.hpp"
@@ -32,18 +36,29 @@ class match_queue{
         }
 
         //阻塞线程
-        void wait()
+        //等待队列中至少有指定数量的元素，避免检查和等待之间丢失唤醒
+        bool wait_for_size(size_t count, const std::atomic<bool> &stop)
         {
             std::unique_lock<std::mutex> lock(_mutex);
-            _cond.wait(lock);
+            _cond.wait(lock, [&]() {
+                return stop.load() || _list.size() >= count;
+            });
+            return !stop.load();
         }
+
+        //唤醒等待线程，供匹配器安全退出时使用
+        void notify_all() { _cond.notify_all(); }
 
         //入队数据，唤醒阻塞线程
         void push(const T &data)
         {
             
             std::unique_lock<std::mutex> lock(_mutex);
-            _list.push_back(data);
+            //同一用户只能进入一次匹配队列，避免重复点击造成自己匹配自己
+            if(std::find(_list.begin(), _list.end(), data) == _list.end())
+            {
+                _list.push_back(data);
+            }
             //唤醒所有正在等待的线程
             _cond.notify_all();
         }
@@ -64,7 +79,7 @@ class match_queue{
         }
 
         //移除指定数据
-        void remove(T &data)
+        void remove(const T &data)
         {
             
             std::unique_lock<std::mutex> lock(_mutex);
@@ -89,15 +104,16 @@ class matcher
         room_manager *_rm;
         user_table *_ut;
         online_manager *_om;
+        std::atomic<bool> _stop;
     private:
         void handle_match(match_queue<uint64_t> &mq) //引用
         {
-            while(1)
+            while(!_stop.load())
             {
-                //1. 判断队列人数是否 > 2 ; <2则阻塞等待
-                while(mq.size() < 2)
+                //1. 队列人数不足时阻塞，析构时由 stop 标志唤醒
+                if(!mq.wait_for_size(2, _stop))
                 {
-                    mq.wait();
+                    break;
                 }
                 //2. 走下来代表人数够了， 出队两个玩家
                 uint64_t uid1;
@@ -137,6 +153,10 @@ class matcher
                     continue;
                 }
 
+                //匹配成功后立即退出大厅在线表，避免房间连接建立时被误判为重复登录
+                _om->exit_game_hall(uid1);
+                _om->exit_game_hall(uid2);
+
                 //5. 对两个玩家进行响应
                 Json::Value resp;
                 resp["optype"] = "match_success";
@@ -165,14 +185,27 @@ class matcher
     public:
         matcher(room_manager *rm, user_table *ut, online_manager *om)
         :_rm(rm),
-        _ut(ut),
+            _ut(ut),
         _om(om),
+        _stop(false),
     //std::thread( 要跑的函数 , 属于哪个对象 )
         _th_normal(std::thread(&matcher::th_normal_entry, this)),
         _th_high(std::thread(&matcher::th_high_entry, this)),
         _th_super(std::thread(&matcher::th_super_entry, this))
         {
             DLOG("游戏匹配模块初始化完毕！");
+        }
+
+        //停止匹配线程，避免服务器退出时 std::thread 仍处于 joinable 状态
+        ~matcher()
+        {
+            _stop.store(true);
+            _q_normal.notify_all();
+            _q_high.notify_all();
+            _q_super.notify_all();
+            if(_th_normal.joinable()) { _th_normal.join(); }
+            if(_th_high.joinable()) { _th_high.join(); }
+            if(_th_super.joinable()) { _th_super.join(); }
         }
 
         bool add(uint64_t uid)

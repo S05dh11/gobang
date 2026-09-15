@@ -12,6 +12,10 @@ gobang
 *.swp
 *.swo
 
+# Qt Creator 本机配置与构建产物
+qt_client/qt_client.pro.user
+build-qt_client-*/
+
 # OS
 Thumbs.db
 .DS_Store

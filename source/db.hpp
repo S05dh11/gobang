@@ -11,6 +11,23 @@ class user_table{
     private:
         MYSQL *_mysql;        //mysql操作句柄
         std::mutex _mutex;   //互斥锁保护数据库访问操作
+    private:
+        //使用 MySQL 转义函数处理用户输入，避免直接拼接造成 SQL 注入和缓冲区溢出
+        std::string escape(const std::string &value)
+        {
+            std::vector<char> buffer(value.size() * 2 + 1);
+            unsigned long len = mysql_real_escape_string(_mysql, buffer.data(), value.c_str(), value.size());
+            return std::string(buffer.data(), len);
+        }
+
+        bool valid_login_input(const Json::Value &user)
+        {
+            return user["username"].isString() && user["password"].isString() &&
+                   !user["username"].asString().empty() &&
+                   user["username"].asString().size() <= 32 &&
+                   !user["password"].asString().empty() &&
+                   user["password"].asString().size() <= 128;
+        }
     public:
         user_table(
             const std::string &host,       //主机地址
@@ -34,14 +51,17 @@ class user_table{
             //插入用户的 SQL 命令模板
     #define INSERT_USER "insert into user values(null, '%s', MD5('%s'), 1000, 0, 0);"
 
-            if(user["username"].isNull() || user["password"].isNull())
+            //注册输入必须是非空字符串，并限制长度，避免异常请求进入数据库层
+            if(!valid_login_input(user))
             {
                 DLOG("INPUT PASSWORD OR USERNAME");
                 return false;
             }
-            //拼好后存到 sql 字符数组里
-            char sql[4096] = {0};
-            sprintf(sql, INSERT_USER, user["username"].asCString(), user["password"].asCString());
+            std::unique_lock<std::mutex> lock(_mutex);
+            std::string username = escape(user["username"].asString());
+            std::string password = escape(user["password"].asString());
+            //使用 SHA-256 替代 MD5，避免继续生成容易碰撞的弱密码摘要
+            std::string sql = "insert into user values(null, '" + username + "', SHA2('" + password + "', 256), 1000, 0, 0);";
             //放到数据库去执行拼好的这句话
             bool ret = mysql_util::mysql_exec(_mysql, sql);
             if(ret == false)
@@ -57,32 +77,24 @@ class user_table{
         {
             //以用户名和密码共同作为查询过滤条件
     #define LOGIN_USER "select id, score, total_count, win_count from user where username='%s' and password=MD5('%s');"
-            char sql[4096] = {0};
-            sprintf(sql, LOGIN_USER, user["username"].asCString(), user["password"].asCString());
+            if(!valid_login_input(user)) { return false; }
+            std::unique_lock<std::mutex> lock(_mutex);
+            std::string username = escape(user["username"].asString());
+            std::string password = escape(user["password"].asString());
+            std::string sql = "select id, score, total_count, win_count from user where username='" + username + "' and password=SHA2('" + password + "', 256);";
 
             MYSQL_RES *res = NULL;
-            {
-                std::unique_lock<std::mutex> lock(_mutex);
-                //放到数据库去执行拼好的这句话
-                bool ret = mysql_util::mysql_exec(_mysql, sql);
-                if(ret == false)
-                {
-                    DLOG(" user login failed!!\n");
-                    return false;
-                }
-                //按理说要么有数据，要么没数据，就算有数据也只能有一条
-                res = mysql_store_result(_mysql);
-                if(res == NULL)
-                {
-                    DLOG("have no login user info!!");
-                    return false;
-                }
-            }
+            //放到数据库去执行拼好的这句话，并在同一把锁内消费结果集
+            bool ret = mysql_util::mysql_exec(_mysql, sql);
+            if(ret == false) { DLOG(" user login failed!!\n"); return false; }
+            res = mysql_store_result(_mysql);
+            if(res == NULL) { DLOG("have no login user info!!"); return false; }
         
             int row_num = mysql_num_rows(res);
             if(row_num != 1)
             {
                 DLOG("the user information queried is not unique!!");
+                mysql_free_result(res);
                 return false;
             }
             MYSQL_ROW row = mysql_fetch_row(res);
@@ -98,31 +110,21 @@ class user_table{
         bool select_by_name(const std::string &name, Json::Value &user)
         {
     #define USER_BY_NAME "select id, score, total_count, win_count from user where username='%s';"
-            char sql[4096] = {0};
-            sprintf(sql, USER_BY_NAME,name.c_str());
+            if(name.empty() || name.size() > 32) { return false; }
+            std::unique_lock<std::mutex> lock(_mutex);
+            std::string sql = "select id, score, total_count, win_count from user where username='" + escape(name) + "';";
             //放到数据库去执行拼好的这句话
             MYSQL_RES *res = NULL;
-            {
-                std::unique_lock<std::mutex> lock(_mutex);
-                bool ret = mysql_util::mysql_exec(_mysql, sql);
-                if(ret == false)
-                {
-                    DLOG(" get user by name failed!!\n");
-                    return false;
-                }
-                //按理说要么有数据，要么没数据，就算有数据也只能有一条
-                res = mysql_store_result(_mysql);
-                if(res == NULL)
-                {
-                    DLOG("have no user info!!");
-                    return false;
-                }
-            }
+            bool ret = mysql_util::mysql_exec(_mysql, sql);
+            if(ret == false) { DLOG(" get user by name failed!!\n"); return false; }
+            res = mysql_store_result(_mysql);
+            if(res == NULL) { DLOG("have no user info!!"); return false; }
 
             int row_num = mysql_num_rows(res);
             if(row_num != 1)
             {
                 DLOG("the user information queried is not unique!!");
+                mysql_free_result(res);
                 return false;
             }
             MYSQL_ROW row = mysql_fetch_row(res);
@@ -136,33 +138,22 @@ class user_table{
         }
 
         //通过用户id获取用户信息
-        bool select_by_id(uint16_t id, Json::Value &user)
+        bool select_by_id(uint64_t id, Json::Value &user)
         {
     #define USER_BY_ID "select username, score, total_count, win_count from user where id='%d';"
-            char sql[4096] = {0};
-            sprintf(sql, USER_BY_ID, id);
+            std::unique_lock<std::mutex> lock(_mutex);
+            std::string sql = "select username, score, total_count, win_count from user where id=" + std::to_string(id) + ";";
             //放到数据库去执行拼好的这句话
             MYSQL_RES *res = NULL;
-            {
-                std::unique_lock<std::mutex> lock(_mutex);
-                bool ret = mysql_util::mysql_exec(_mysql, sql);
-                if(ret == false)
-                {
-                    DLOG(" get user by id failed!!\n");
-                    return false;
-                }
-                //按理说要么有数据，要么没数据，就算有数据也只能有一条
-                res = mysql_store_result(_mysql);
-                if(res == NULL)
-                {
-                    DLOG("have no user info!!");
-                    return false;
-                }
-            }
+            bool ret = mysql_util::mysql_exec(_mysql, sql);
+            if(ret == false) { DLOG(" get user by id failed!!\n"); return false; }
+            res = mysql_store_result(_mysql);
+            if(res == NULL) { DLOG("have no user info!!"); return false; }
             int row_num = mysql_num_rows(res);
             if(row_num != 1)
             {
                 DLOG("the user information queried is not unique!!");
+                mysql_free_result(res);
                 return false;
             }
             MYSQL_ROW row = mysql_fetch_row(res);
@@ -176,11 +167,12 @@ class user_table{
         }
         
         //胜利时天梯分数增加30，战斗场次增加1，胜场增加1
-        bool win(uint16_t id)
+        bool win(uint64_t id)
         {
     #define USER_WIN "update user set score=score+30, total_count=total_count+1, win_count=win_count+1 where id=%d;"
-            char sql[4096] = {0};
-            sprintf(sql, USER_WIN, id);
+            //更新操作也必须使用同一把锁，MYSQL 连接句柄不能被并发使用
+            std::unique_lock<std::mutex> lock(_mutex);
+            std::string sql = "update user set score=score+30, total_count=total_count+1, win_count=win_count+1 where id=" + std::to_string(id) + ";";
             bool ret = mysql_util::mysql_exec(_mysql, sql);
             if(ret == false)
             {
@@ -191,11 +183,12 @@ class user_table{
         }
 
         //失败时天梯分数减少，战斗场次增加，胜场不变
-        bool lose(uint16_t id)
+        bool lose(uint64_t id)
         {
     #define USER_LOSE "update user set score=score-30, total_count=total_count+1 where id=%d;"
-            char sql[4096] = {0};
-            sprintf(sql, USER_LOSE, id);
+            //更新操作也必须使用同一把锁，MYSQL 连接句柄不能被并发使用
+            std::unique_lock<std::mutex> lock(_mutex);
+            std::string sql = "update user set score=score-30, total_count=total_count+1 where id=" + std::to_string(id) + ";";
             bool ret = mysql_util::mysql_exec(_mysql, sql);
             if(ret == false)
             {

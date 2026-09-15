@@ -1,4 +1,4 @@
-//在线用户管理模块
+//在线用户管理模块：拒绝同一用户的重复大厅或房间连接
 
 #ifndef __M_ONLINE_H__
 #define __M_ONLINE_H__
@@ -22,14 +22,14 @@ class online_manager{
         bool enter_game_hall(uint64_t uid, wsserver_t::connection_ptr &conn)
         {
             std::unique_lock<std::mutex> local(_mutex);
-            _hall_user.insert(std::make_pair(uid,conn));
-            return true;
+            //使用 emplace 的返回值拒绝同一用户的重复连接
+            return _hall_user.emplace(uid, conn).second;
         }
         bool enter_game_room(uint64_t uid, wsserver_t::connection_ptr &conn)
         {
             std::unique_lock<std::mutex> local(_mutex);
-            _room_user.insert(std::make_pair(uid,conn));
-            return true;
+            //使用 emplace 的返回值拒绝同一用户的重复连接
+            return _room_user.emplace(uid, conn).second;
         }
 
         //websoket连接断开时才会 移除 游戏大厅 & 游戏房间在线用户管理

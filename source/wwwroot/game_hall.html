@@ -1,3 +1,4 @@
+<!-- 大厅页面：使用安全文本渲染和当前协议对应的 WebSocket 连接 -->
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -23,7 +24,9 @@
 
     <script src="./js/jquery.min.js"></script>
     <script>
-        var ws_url = "ws://" + location.host + "/hall";
+        //根据当前页面协议选择 WebSocket 协议，HTTPS 页面必须使用加密连接
+        var ws_protocol = location.protocol === "https:" ? "wss://" : "ws://";
+        var ws_url = ws_protocol + location.host + "/hall";
         var ws_hdl = null;
 
         window.onbeforeunload = function() {
@@ -53,10 +56,10 @@
                 url: "/info",
                 type: "get",
                 success: function(res) {
-                    var info_html = "<p>" + "用户：" + res.username + " 积分：" + res.score + 
-                        "</br>" + "比赛场次：" + res.total_count + " 获胜场次：" + res.win_count + "</p>";
                     var screen_div = document.getElementById("screen");
-                    screen_div.innerHTML = info_html;
+                    //用户名来自服务器，逐项写入文本节点，避免拼接 HTML 造成 XSS
+                    screen_div.textContent = "用户：" + res.username + " 积分：" + res.score +
+                        "\n比赛场次：" + res.total_count + " 获胜场次：" + res.win_count;
 
                     ws_hdl = new WebSocket(ws_url);
                     ws_hdl.onopen = ws_onopen;
