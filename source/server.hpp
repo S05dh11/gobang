@@ -296,6 +296,29 @@ class gobang_server{
             return ssp;
         }
 
+        //顶号接管：当同一用户的新连接建立而旧连接尚未断开时（典型场景：对局结束
+        //后从房间返回大厅，旧房间连接的关闭事件晚于新大厅连接的建立），
+        //主动断开旧连接并清理其在线/匹配/房间状态，由新连接接管，避免误判"重复登录"
+        void takeover_old_connection(uint64_t uid)
+        {
+            //1. 清理旧的大厅连接与匹配队列
+            wsserver_t::connection_ptr old_hall = _om.get_conn_from_hall(uid);
+            if (old_hall.get() != nullptr) {
+                _om.exit_game_hall(uid, old_hall);
+                _mm.del(uid);
+                websocketpp::lib::error_code ec;
+                _wssrv.close(old_hall->get_handle(), websocketpp::close::status::normal, "账号在其它客户端登录", ec);
+            }
+            //2. 清理旧的房间连接与房间占用（对局中则按掉线判负结算）
+            wsserver_t::connection_ptr old_room = _om.get_conn_from_room(uid);
+            if (old_room.get() != nullptr) {
+                _om.exit_game_room(uid, old_room);
+                _rm.remove_room_user(uid);
+                websocketpp::lib::error_code ec;
+                _wssrv.close(old_room->get_handle(), websocketpp::close::status::normal, "账号在其它客户端登录", ec);
+            }
+        }
+
         //游戏大厅长连接建立成功
         void wsopen_game_hall(wsserver_t::connection_ptr conn) 
         {
@@ -306,12 +329,10 @@ class gobang_server{
             if (ssp.get() == nullptr) {
                 return;
             }
-            //2. 判断当前客户端是否是重复登录
+            //2. 若玩家已在大厅/房间，多为旧连接尚未断开完成的时序竞争（如对局结束
+            //返回大厅），直接接管清理旧连接，不再误报"重复登录"
             if (_om.is_in_hall(ssp->get_user()) || _om.is_in_room(ssp->get_user())) {
-                resp_json["optype"] = "hall_ready";
-                resp_json["reason"] = "玩家重复登录！";
-                resp_json["result"] = false;
-                return ws_resp(conn, resp_json);
+                takeover_old_connection(ssp->get_user());
             }
             //3. 将当前客户端以及连接加入到游戏大厅
             if(!_om.enter_game_hall(ssp->get_user(), conn))
@@ -338,12 +359,10 @@ class gobang_server{
             if (ssp.get() == nullptr) {
                 return;
             }
-            //2. 当前用户是否已经在在线用户管理的游戏房间（所有同段位在线在的房间）或者游戏大厅中---在线用户管理  用来检查是否在线，防止同一个用户开两个客户端
+            //2. 若玩家已在大厅/房间，多为旧连接尚未断开完成的时序竞争，
+            //直接接管清理旧连接，不再误报"重复登录"
             if (_om.is_in_hall(ssp->get_user()) || _om.is_in_room(ssp->get_user())) {
-                resp_json["optype"] = "room_ready";
-                resp_json["reason"] = "玩家重复登录！";
-                resp_json["result"] = false;
-                return ws_resp(conn, resp_json);
+                takeover_old_connection(ssp->get_user());
             }
             //3. 判断当前用户是否已经创建好了房间 --- 房间管理（两人单独对战的房间）
             room_ptr rp = _rm.get_room_by_uid(ssp->get_user());
@@ -397,9 +416,12 @@ class gobang_server{
             if (ssp.get() == nullptr) {
                 return;
             }
-            //1. 将玩家从游戏大厅中移除
+            //1. 将玩家从游戏大厅中移除（仅当记录的连接就是本次断开的连接时才移除）
+            //若返回 false 说明旧连接已被新连接接管，直接返回，避免误删新连接的会话状态
+            if (_om.exit_game_hall(ssp->get_user(), conn) == false) {
+                return;
+            }
             _mm.del(ssp->get_user());
-            _om.exit_game_hall(ssp->get_user());
             //2. 将session恢复生命周期的管理，设置定时销毁
             _sm.set_session_expire_time(ssp->ssid(), SESSION_TIMEOUT);
         }
@@ -412,8 +434,11 @@ class gobang_server{
             if (ssp.get() == nullptr) {
                 return;
             }
-            //1. 将玩家从在线用户管理中移除
-            _om.exit_game_room(ssp->get_user());
+            //1. 将玩家从在线用户管理中移除（仅当记录的连接就是本次断开的连接时才移除）
+            //若返回 false 说明旧连接已被新连接接管，直接返回，避免误删新连接的会话状态
+            if (_om.exit_game_room(ssp->get_user(), conn) == false) {
+                return;
+            }
             //2. 将session回复生命周期的管理，设置定时销毁
             _sm.set_session_expire_time(ssp->ssid(), SESSION_TIMEOUT);
             //3. 将玩家从游戏房间中移除，房间中所有用户退出了就会销毁房间

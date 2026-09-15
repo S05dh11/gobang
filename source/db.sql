@@ -1,4 +1,4 @@
---数据库初始化：密码保存 SHA-256 摘要，数值字段不允许为空
+-- 数据库初始化：密码保存 SHA-256 摘要，数值字段不允许为空
 drop database if  exists gobang;
 create database if not exists gobang;
 use gobang;

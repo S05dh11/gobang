@@ -141,7 +141,10 @@ void NetworkClient::sendJson(const QJsonObject &json)
 void NetworkClient::closeSocket()
 {
     _socket_type = SOCKET_NONE;
-    _websocket.close();
+    //使用 abort() 立即断开连接，确保服务端能尽快收到断开通知并清理在线状态；
+    //close() 的优雅关闭握手耗时较长（需等待服务端回包），返回大厅时容易
+    //让新的大厅连接先于旧房间连接的断开到达服务端，被误判为"重复登录"
+    _websocket.abort();
 }
 
 QJsonObject NetworkClient::parseReply(const QByteArray &body, bool &ok) const

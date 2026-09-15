@@ -33,16 +33,37 @@ class online_manager{
         }
 
         //websoket连接断开时才会 移除 游戏大厅 & 游戏房间在线用户管理
-        bool exit_game_hall(uint64_t uid)
+        //传入 conn 时：仅当记录中的连接就是当前断开的连接才移除，返回是否真正移除
+        //这样旧连接延迟到达的断开事件，不会误删用户的新连接（顶号接管后的新连接）
+        bool exit_game_hall(uint64_t uid, const wsserver_t::connection_ptr &conn = wsserver_t::connection_ptr())
         {
             std::unique_lock<std::mutex> local(_mutex);
-            _hall_user.erase(uid);
+            auto it = _hall_user.find(uid);
+            if(it == _hall_user.end())
+            {
+                return false;
+            }
+            //conn 非空且与记录不一致：该连接已被新连接接管，忽略这次旧的断开事件
+            if(conn.get() != nullptr && it->second != conn)
+            {
+                return false;
+            }
+            _hall_user.erase(it);
             return true;
         }
-        bool exit_game_room(uint64_t uid)
+        bool exit_game_room(uint64_t uid, const wsserver_t::connection_ptr &conn = wsserver_t::connection_ptr())
         {
             std::unique_lock<std::mutex> local(_mutex);
-            _room_user.erase(uid);
+            auto it = _room_user.find(uid);
+            if(it == _room_user.end())
+            {
+                return false;
+            }
+            if(conn.get() != nullptr && it->second != conn)
+            {
+                return false;
+            }
+            _room_user.erase(it);
             return true;
         }
 
