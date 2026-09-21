@@ -7,6 +7,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 
+//初始化，url为服务器开放端口，默认socket类型为无
 NetworkClient::NetworkClient(QObject *parent)
     : QObject(parent),
       _server_url("http://127.0.0.1:8888"),
